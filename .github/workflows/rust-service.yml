@@ -258,6 +258,14 @@ jobs:
     env:
       # Drops the DWARF, which is what makes target/ multi-gigabyte.
       CARGO_PROFILE_DEV_DEBUG: "0"
+      # THE JOB IS SIZED TO THE SELF-HOSTED RUNNER'S MEMORY CAP. `arc-large` caps a runner
+      # container at 16Gi, and cargo sizes its job count from the cgroup's 4 CPUs; four
+      # concurrent rustc processes on a large workspace are what OOM-kill the pod (measured on
+      # conveyor #1123: a shard's runner was killed by its memory cgroup mid-build). Two keeps
+      # the peak inside the cap. Test binaries get the same treatment: nextest defaults to the
+      # CPU count, and four suites holding a Postgres each is a second memory peak.
+      CARGO_BUILD_JOBS: "2"
+      NEXTEST_TEST_THREADS: "2"
       PG_IMAGE: ${{ inputs.postgres_image }}
       REDIS_IMAGE: ${{ inputs.redis_image }}
       # The names every hand-rolled consumer already exports, so a migrated caller's tests keep
