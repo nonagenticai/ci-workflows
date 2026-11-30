@@ -24,8 +24,12 @@ name: rust-service-public
 # reusable workflow must not hold one) and the web/leptos build (its fixtures belong to the
 # caller). Both stay caller-local, on top of this archetype.
 #
-# The runner is fixed to `ubuntu-latest` and is not an input. A consumer that needs a bigger box
-# is a consumer whose suite needs looking at.
+# THE TEST SHARD RUNNER IS ROUTED, NOT FIXED. A trusted event (push, workflow_dispatch,
+# merge_group, or a pull_request whose head repo is this repository) runs the shards on the
+# estate's own Rust-check pool (`arc-large`, org runner group `arc-trusted`); a pull_request
+# from a FORK always runs on `ubuntu-latest`, because fork code must never execute on the
+# self-hosted pool. The scans and the image build stay on GitHub-hosted runners: they are short
+# or build-tier work, and keeping them there preserves the hosted lane.
 
 on:
   workflow_call:
@@ -85,6 +89,15 @@ on:
         description: "Image tag for the Redis service."
         type: string
         default: "library/redis:8.10.1-alpine"
+      runs_on:
+        description: >
+          Runner label for the test shards on a TRUSTED event (push, workflow_dispatch,
+          merge_group, or a pull_request whose head repo is this repository). A pull_request
+          from a fork ALWAYS runs on `ubuntu-latest`: fork code never executes on the
+          self-hosted pool. `arc-large` is the estate's Rust-check tier (16Gi runner
+          container, org runner group `arc-trusted`). Pass `ubuntu-latest` to opt out.
+        type: string
+        default: "arc-large"
       cache_shared_key:
         description: >
           `shared-key` for Swatinem/rust-cache. Set it to the SAME value the repository's PR CI
@@ -226,7 +239,10 @@ jobs:
   checks-shard:
     if: ${{ !github.event.repository.private }}
     needs: plan
-    runs-on: ubuntu-latest
+    # A fork PR never reaches the self-hosted pool. The expression is repeated, not factored
+    # into a job output, so it is read at the only place it matters: where the runner is chosen.
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && inputs.runs_on || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
       contents: read
@@ -242,6 +258,14 @@ jobs:
     env:
       # Drops the DWARF, which is what makes target/ multi-gigabyte.
       CARGO_PROFILE_DEV_DEBUG: "0"
+      # THE JOB IS SIZED TO THE SELF-HOSTED RUNNER'S MEMORY CAP. `arc-large` caps a runner
+      # container at 16Gi, and cargo sizes its job count from the cgroup's 4 CPUs; four
+      # concurrent rustc processes on a large workspace are what OOM-kill the pod (measured on
+      # conveyor #1123: a shard's runner was killed by its memory cgroup mid-build). Two keeps
+      # the peak inside the cap. Test binaries get the same treatment: nextest defaults to the
+      # CPU count, and four suites holding a Postgres each is a second memory peak.
+      CARGO_BUILD_JOBS: "2"
+      NEXTEST_TEST_THREADS: "2"
       PG_IMAGE: ${{ inputs.postgres_image }}
       REDIS_IMAGE: ${{ inputs.redis_image }}
       # The names every hand-rolled consumer already exports, so a migrated caller's tests keep
@@ -261,6 +285,14 @@ jobs:
       - name: toolchain follows rust-toolchain.toml
         run: |
           set -euo pipefail
+          # GitHub-hosted images ship rustup; a self-hosted runner may not. Bootstrap only when
+          # missing, and export the cargo bin dir so every later step sees the toolchain.
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain stable --profile default --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
           rustup show
           rustc --version
           cargo --version
@@ -358,7 +390,11 @@ jobs:
           # Onto PATH, not just an absolute path: a workspace's own tests may invoke
           # `cargo-nextest` by name, and a binary reachable only as
           # "$RUNNER_TEMP/cargo-nextest" would make those pass here and fail elsewhere.
-          install -m 0755 "$RUNNER_TEMP/cargo-nextest" /usr/local/bin/cargo-nextest
+          # $HOME/.cargo/bin is on PATH on GitHub-hosted already, and the toolchain bootstrap
+          # above adds it through GITHUB_PATH on a self-hosted runner, where /usr/local/bin is
+          # not writable by the runner user.
+          mkdir -p "$HOME/.cargo/bin"
+          install -m 0755 "$RUNNER_TEMP/cargo-nextest" "$HOME/.cargo/bin/cargo-nextest"
 
       - name: cargo nextest run (shard portion)
         if: ${{ inputs.test_command == '' }}
