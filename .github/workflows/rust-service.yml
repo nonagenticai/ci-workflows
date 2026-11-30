@@ -390,7 +390,11 @@ jobs:
           # Onto PATH, not just an absolute path: a workspace's own tests may invoke
           # `cargo-nextest` by name, and a binary reachable only as
           # "$RUNNER_TEMP/cargo-nextest" would make those pass here and fail elsewhere.
-          install -m 0755 "$RUNNER_TEMP/cargo-nextest" /usr/local/bin/cargo-nextest
+          # $HOME/.cargo/bin is on PATH on GitHub-hosted already, and the toolchain bootstrap
+          # above adds it through GITHUB_PATH on a self-hosted runner, where /usr/local/bin is
+          # not writable by the runner user.
+          mkdir -p "$HOME/.cargo/bin"
+          install -m 0755 "$RUNNER_TEMP/cargo-nextest" "$HOME/.cargo/bin/cargo-nextest"
 
       - name: cargo nextest run (shard portion)
         if: ${{ inputs.test_command == '' }}
