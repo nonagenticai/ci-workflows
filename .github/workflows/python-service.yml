@@ -68,7 +68,7 @@ on:
         type: string
         default: "--all-extras"
       has_postgres:
-        description: "Start an ephemeral pgvector/pgvector:pg18 and export DATABASE_URL + PG_*."
+        description: "Start an ephemeral pgvector/pgvector:pg19 and export DATABASE_URL + PG_*."
         type: boolean
         default: false
       database_name:
@@ -242,7 +242,7 @@ jobs:
             --shm-size=1g \
             -e POSTGRES_USER=ci_test -e POSTGRES_PASSWORD=ci_test -e POSTGRES_DB="$DB" \
             -v cipg:/var/lib/postgresql \
-            pgvector/pgvector:pg18 \
+            pgvector/pgvector:pg19 \
             -c fsync=off -c max_connections=300 \
             -c checkpoint_timeout=30s -c max_wal_size=256MB 2>&1)"; then
             echo "::error::docker run failed for the CI database"; echo "$out"; exit 1

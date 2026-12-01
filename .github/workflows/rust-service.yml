@@ -80,7 +80,7 @@ on:
       postgres_image:
         description: "Image tag for the Postgres service."
         type: string
-        default: "postgres:18"
+        default: "postgres:19"
       needs_redis:
         description: "Start Redis on 127.0.0.1:6379 before the compile."
         type: boolean
