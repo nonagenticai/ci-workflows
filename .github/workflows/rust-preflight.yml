@@ -82,7 +82,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       # Named once rather than written inline: a literal `name:tag` in a `docker` line trips the
       # estate's upstream-ref lint, and the variable form is what the archetype already uses.
-      PG_IMAGE: postgres:18
+      PG_IMAGE: postgres:19
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
