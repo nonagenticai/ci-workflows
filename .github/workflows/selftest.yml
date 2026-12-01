@@ -28,6 +28,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: release downloads retry (self-test + scan)
+        run: |
+          set -euo pipefail
+          python3 scripts/check-release-fetch.py --self-test
+          python3 scripts/check-release-fetch.py
+
       - name: actionlint (pinned release tarball, checksum verified)
         env:
           ACTIONLINT_VERSION: 1.7.12
@@ -36,7 +42,7 @@ jobs:
           set -euo pipefail
           tmp="$(mktemp -d)"
           url="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          curl -fsSL --retry 3 --max-time 60 "$url" -o "$tmp/actionlint.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 60 "$url" -o "$tmp/actionlint.tar.gz"
           echo "${ACTIONLINT_SHA256}  $tmp/actionlint.tar.gz" | sha256sum -c -
           tar -xzf "$tmp/actionlint.tar.gz" -C "$tmp" actionlint
           "$tmp/actionlint" -color
@@ -64,6 +70,8 @@ jobs:
         run: bash scripts/secret-scan.sh
       - name: no-private-refs (this tree)
         run: bash scripts/no-private-refs.sh
+      - name: release fetches retry the observed 618 (behavioural proof)
+        run: bash scripts/tests/release-fetch-retry.sh
 
       # A guard that has only ever been seen to pass is indistinguishable from one that cannot
       # fail. This is the positive control: the exact shape that was published in a real public

@@ -23,7 +23,7 @@ workflow_dir="${CI_WORKFLOWS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pw
 tmp="${RUNNER_TEMP:-/tmp}"
 
 if ! command -v betterleaks >/dev/null 2>&1; then
-  curl -fsSL -o "$tmp/betterleaks.tgz" \
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 -o "$tmp/betterleaks.tgz" \
     "https://github.com/betterleaks/betterleaks/releases/download/v${version}/betterleaks_${version}_linux_x64.tar.gz"
   echo "${sha}  $tmp/betterleaks.tgz" | sha256sum -c -
   mkdir -p "$tmp/bin"
