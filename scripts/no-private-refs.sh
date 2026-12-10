@@ -31,6 +31,10 @@ HARD=(
   # this guard exists to clear. A hostname is always followed by a delimiter (port, path, quote,
   # space, end of line); an identifier is followed by `_`, and a method call by `(`.
   '\.internal([^A-Za-z0-9_(]|$)'
+  # Kubernetes service DNS. `\.internal` does not match it, and four public READMEs were
+  # published carrying `licenses.licenses.svc.cluster.local:8544` (measured 2026-11-13) —
+  # internal topology an outsider can map a deployment with.
+  '\.svc\.cluster\.local'
   '100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}'
   # Needs a boundary BEFORE the word. A bare `ts\.net` matched `parts.netloc` in `licenses`'
   # models.py (the `t` of `parts` plus `.netloc`). A real MagicDNS name is preceded by `.` or a
@@ -50,6 +54,16 @@ HARD=(
   # suffix, which is the two ways one actually gets written down.
   '(ssh|scp|rsync) +[^ ]*(mf1|hp1|hp2|mini1|mini2|mini3|worker3)'
   '(^|[^A-Za-z0-9_-])(mf1|hp1|hp2|mini1|mini2|mini3|worker3)\.(local|internal|ts\.net)([^A-Za-z0-9_-]|$)'
+  # The licence-token shape, and the reason this guard exists in addition to a secret scanner.
+  # A licence token is 43 base64url characters — below the entropy floor of every scanner the
+  # estate runs, so it has propagated silently through 14 repos. A bare `[A-Za-z0-9_-]{43}` is
+  # useless here: measured on `agent`'s tree it matches 30 snake_case test-function names. Anchor
+  # on a quoted literal on a line that also names a licence or token, which is how one is
+  # actually written into code. Carried by the strata_rag copy of this script before it was
+  # folded into the archetype (2026-12-10); without it a consumer that switches to this script
+  # would lose the guard.
+  "(licen[cs]e|LICEN[CS]E|token|TOKEN).{0,60}[\"'][A-Za-z0-9_-]{43}[\"']"
+  'Authorization: *Bearer [A-Za-z0-9_-]{43}'
 )
 
 # Warnings only: RFC1918 literals are usually a test fixture, but they are still an address.
