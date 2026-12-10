@@ -95,7 +95,7 @@ jobs:
           git config user.email selftest@invalid
           git config user.name selftest
 
-          h='mf1'; ip='192.168.1.119'; k='S'; zone='internal'
+          h='mf1'; ip='192.168.1.119'; k='S'; zone='internal'; l='local'
           {
             printf -- '--     ssh %s@%s \\\n' "$h" "$ip"
             printf -- '--       "echo %s | sudo -%s -u postgres psql -d postgres -f -" \\\n' "$h" "$k"
@@ -103,7 +103,17 @@ jobs:
           {
             printf 'host: postgres.%s\n' "$zone"
             printf 'db: %s.local\n' "$h"
+            printf 'svc: licenses.licenses.svc.cluster.%s:8544\n' "$l"
           } > leaked.md
+          # The licence-token shape: 43 base64url characters, below every scanner's entropy
+          # floor, written as a quoted literal on a line that names a token. Assembled so this
+          # workflow file does not itself contain the shape it refuses.
+          tok="$(printf 'A%.0s' $(seq 1 43))"
+          short="$(printf 'B%.0s' $(seq 1 42))"
+          {
+            printf 'licence_token = "%s"\n' "$tok"
+            printf 'licence_id = "%s"\n' "$short"
+          } > leaked.json
           printf 'import _ "github.com/jackc/pgx/v5"\nvar hp1 = 3\n' > fine.go
 
           git add -A
@@ -112,7 +122,7 @@ jobs:
             cat out.txt
             exit 1
           fi
-          for want in 'PRIVATE: leaked.sql' 'PRIVATE: leaked.md'; do
+          for want in 'PRIVATE: leaked.sql' 'PRIVATE: leaked.md' 'PRIVATE: leaked.json'; do
             grep -qF "$want" out.txt || { echo "::error::expected '$want'"; cat out.txt; exit 1; }
           done
           if grep -qF 'fine.go' out.txt; then
@@ -120,6 +130,13 @@ jobs:
             grep -F 'fine.go' out.txt
             exit 1
           fi
+          # The 42-character near-miss proves the token rule is anchored on 43 digits and does
+          # not fire on every long literal; only the 43-character line is refused.
+          [ "$(grep -c 'PRIVATE: leaked.json' out.txt)" = 1 ] || {
+            echo "::error::the token rule matched more than the one 43-character literal"
+            grep -F 'leaked.json' out.txt
+            exit 1
+          }
           echo "OK: refused the leak, ignored ordinary code"
 
   service:
