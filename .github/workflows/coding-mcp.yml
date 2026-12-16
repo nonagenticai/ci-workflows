@@ -139,6 +139,8 @@ jobs:
               timeout 20 "$bin_dir/coding-mcp")"
           printf '%s' "$reply" | grep -q '"workspace_graph"'
           printf '%s' "$reply" | grep -q '"workspace_diagrams"'
-          echo "mcp_config=$cfg/mcp.json" >> "$GITHUB_OUTPUT"
-          echo "settings=$cfg/settings.json" >> "$GITHUB_OUTPUT"
-          echo "bin_dir=$bin_dir" >> "$GITHUB_OUTPUT"
+          {
+            echo "mcp_config=$cfg/mcp.json"
+            echo "settings=$cfg/settings.json"
+            echo "bin_dir=$bin_dir"
+          } >> "$GITHUB_OUTPUT"
