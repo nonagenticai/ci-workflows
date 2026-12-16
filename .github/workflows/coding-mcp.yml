@@ -1,10 +1,47 @@
-# The coding MCP adapter, reusable: build `coding` + `coding-mcp` at a pinned commit and write the
-# Claude Code MCP server config plus the fail-closed `coding mcp-hook` PreToolUse settings.
+# The coding MCP adapter, reusable: build `coding` + `coding-mcp` at a pinned commit, smoke them,
+# and publish a binaries-only artifact for a consumer job in the caller's workflow.
 #
-# A Claude session in CI consumes the outputs (`mcp_config`, `settings`, `bin_dir`) instead of
-# hand-rolling a build and config per repository. The adapter is an HTTP client only: it stores
-# no repository content and no tokens, and it needs `CODING_TOKEN` only when the coding URL is
-# behind the licence-gated edge. A missing token is recorded as a notice, never a silent pass.
+# Cross-job handoff: the setup job and a consumer job have different RUNNER_TEMP directories, so
+# paths under the setup job's RUNNER_TEMP do not exist in the consumer job. The workflow therefore
+# uploads a binaries-only artifact (`coding`, `coding-mcp` at the artifact root) and exposes its
+# name; the consumer job downloads it into its own RUNNER_TEMP and generates mcp.json and
+# settings.json there from its own CODING_TOKEN environment variable (see README.md for the full
+# caller recipe, or run scripts/coding-mcp-configure.sh from this repository in that job).
+# CODING_TOKEN is never uploaded in the artifact; the token-bearing config is generated in the
+# consumer job from that job's own secret/env.
+#
+# Minimal consumer recipe:
+#   jobs:
+#     coding-mcp:
+#       uses: nonagenticai/ci-workflows/.github/workflows/coding-mcp.yml@main
+#       with:
+#         client_ref: <40-hex nonagenticai/coding commit sha>
+#     session:
+#       needs: coding-mcp
+#       runs-on: ubuntu-latest
+#       steps:
+#         - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+#           with:
+#             repository: nonagenticai/ci-workflows
+#             ref: main
+#             path: .ci-workflows
+#             persist-credentials: false
+#         - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+#           with:
+#             name: ${{ needs.coding-mcp.outputs.artifact_name }}
+#             path: ${{ runner.temp }}/coding-mcp/bin
+#         - name: generate coding MCP config in this job
+#           env:
+#             CODING_TOKEN: ${{ secrets.CODING_GATE_TOKEN }}
+#             CODING_URL: https://api.nonagentic.ai/coding
+#             CODING_TENANT: nonagentic
+#           run: bash .ci-workflows/${{ needs.coding-mcp.outputs.configure_script }}
+#         # claude -p "<task>" --mcp-config "$RUNNER_TEMP/coding-mcp/mcp.json"
+#         #   --settings "$RUNNER_TEMP/coding-mcp/settings.json"
+#
+# The smoke proves tools/list contains workspace_graph and workspace_diagrams, and that the
+# PreToolUse hook `coding mcp-hook` denies Bash (and allows mcp__coding__*). A missing
+# CODING_TOKEN is recorded as a notice, never a silent pass.
 #
 # Gated on `!github.event.repository.private` like every workflow here: a public repository can
 # call it, and a private one reports the job skipped.
@@ -18,34 +55,31 @@ on:
         required: true
         type: string
       coding_url:
-        description: Base URL of the coding service
+        description: Base URL of the coding service used by the smoke check
         required: false
         type: string
         default: https://api.nonagentic.ai/coding
       tenant:
-        description: CODING_TENANT sent in X-Tenant-Id
+        description: CODING_TENANT sent in X-Tenant-Id by the smoke check
         required: false
         type: string
         default: nonagentic
-      journal_path:
-        description: Optional journal path (defaults to a file under RUNNER_TEMP)
+      artifact_name:
+        description: Name for the binaries-only artifact (set a distinct value for multiple calls in one run)
         required: false
         type: string
-        default: ""
+        default: coding-mcp-binaries
     secrets:
       CODING_TOKEN:
-        description: Optional licence bearer for the coding URL; never printed
+        description: Optional; only checked for the missing-token notice here. The consumer job supplies its own token to generate mcp.json.
         required: false
     outputs:
-      mcp_config:
-        description: Path to the generated Claude Code MCP config JSON
-        value: ${{ jobs.coding-mcp.outputs.mcp_config }}
-      settings:
-        description: Path to the generated Claude Code settings JSON (PreToolUse hook)
-        value: ${{ jobs.coding-mcp.outputs.settings }}
-      bin_dir:
-        description: Directory holding the installed coding and coding-mcp binaries
-        value: ${{ jobs.coding-mcp.outputs.bin_dir }}
+      artifact_name:
+        description: Name of the binaries-only artifact (contains coding and coding-mcp at its root) to download in the consumer job
+        value: ${{ jobs.coding-mcp.outputs.artifact_name }}
+      configure_script:
+        description: Path in nonagenticai/ci-workflows of the script that generates mcp.json and settings.json in the consumer job's RUNNER_TEMP
+        value: ${{ jobs.coding-mcp.outputs.configure_script }}
 
 permissions:
   contents: read
@@ -56,91 +90,87 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
-      mcp_config: ${{ steps.configure.outputs.mcp_config }}
-      settings: ${{ steps.configure.outputs.settings }}
-      bin_dir: ${{ steps.configure.outputs.bin_dir }}
-    env:
-      CODING_TOKEN: ${{ secrets.CODING_TOKEN }}
+      artifact_name: ${{ steps.handoff.outputs.artifact_name }}
+      configure_script: ${{ steps.handoff.outputs.configure_script }}
     steps:
       - name: record a missing coding token
-        if: ${{ env.CODING_TOKEN == '' }}
+        env:
+          CODING_TOKEN: ${{ secrets.CODING_TOKEN }}
         run: |
-          echo "::notice title=coding-mcp::CODING_TOKEN is empty; the generated MCP config carries no bearer token (use an in-cluster URL or unauthenticated calls only)."
+          set -euo pipefail
+          if [ -z "${CODING_TOKEN:-}" ]; then
+            echo "::notice title=coding-mcp::CODING_TOKEN is empty; the consumer job's configure step must supply its own token (otherwise the generated MCP config carries no bearer token)."
+          fi
 
       - name: build coding and coding-mcp at the pinned ref
         env:
           CLIENT_REF: ${{ inputs.client_ref }}
         run: |
           set -euo pipefail
+          install_root="$RUNNER_TEMP/coding-mcp-install"
           cargo install --git https://github.com/nonagenticai/coding --locked \
             --rev "$CLIENT_REF" --bin coding --bin coding-mcp \
-            --root "$RUNNER_TEMP/coding-mcp-install"
+            --root "$install_root"
+          # Stage ONLY the two binaries: cargo's --root also writes .crates.toml/.crates2.json
+          # and nothing else may enter the handoff artifact.
+          artifact="$RUNNER_TEMP/coding-mcp-artifact"
+          rm -rf "$artifact"
+          mkdir -p "$artifact/bin"
+          install -m 0755 "$install_root/bin/coding" "$artifact/bin/coding"
+          install -m 0755 "$install_root/bin/coding-mcp" "$artifact/bin/coding-mcp"
 
-      - name: write the MCP config and fail-closed hook settings, then smoke tools/list
-        id: configure
+      - name: smoke tools/list and fail-closed hook on the staged binaries
         env:
           CODING_URL_IN: ${{ inputs.coding_url }}
           TENANT_IN: ${{ inputs.tenant }}
-          JOURNAL_IN: ${{ inputs.journal_path }}
         run: |
           set -euo pipefail
-          bin_dir="$RUNNER_TEMP/coding-mcp-install/bin"
-          cfg="$RUNNER_TEMP/coding-mcp"
-          mkdir -p "$cfg"
-          journal="${JOURNAL_IN:-$cfg/journal.ndjson}"
-          python3 - "$bin_dir" "$cfg" "$CODING_URL_IN" "$TENANT_IN" "$journal" <<'PY'
-          import json
-          import os
-          import sys
-
-          bin_dir, cfg, url, tenant, journal = sys.argv[1:]
-          token = os.environ.get("CODING_TOKEN", "")
-          mcp = {
-              "mcpServers": {
-                  "coding": {
-                      "command": f"{bin_dir}/coding-mcp",
-                      "env": {
-                          "CODING_URL": url,
-                          "CODING_TENANT": tenant,
-                          "CODING_TOKEN": token,
-                          "CODING_MCP_JOURNAL": journal,
-                      },
-                  }
-              }
-          }
-          settings = {
-              "hooks": {
-                  "PreToolUse": [
-                      {
-                          "matcher": "*",
-                          "hooks": [
-                              {
-                                  "type": "command",
-                                  "command": f"{bin_dir}/coding mcp-hook",
-                              }
-                          ],
-                      }
-                  ]
-              }
-          }
-          for name, doc in (("mcp.json", mcp), ("settings.json", settings)):
-              path = os.path.join(cfg, name)
-              with open(path, "w", encoding="utf-8") as handle:
-                  json.dump(doc, handle, indent=2)
-                  handle.write("\n")
-              os.chmod(path, 0o600)
-          PY
+          bin_dir="$RUNNER_TEMP/coding-mcp-artifact/bin"
+          test -x "$bin_dir/coding"
+          test -x "$bin_dir/coding-mcp"
+          smoke="$RUNNER_TEMP/coding-mcp-smoke"
+          mkdir -p "$smoke"
           reply="$(printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1"}}}' \
             '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
             | env CODING_URL="$CODING_URL_IN" CODING_TENANT="$TENANT_IN" \
-              CODING_MCP_JOURNAL="$cfg/smoke-journal.ndjson" \
+              CODING_MCP_JOURNAL="$smoke/journal.ndjson" \
               timeout 20 "$bin_dir/coding-mcp")"
-          printf '%s' "$reply" | grep -q '"workspace_graph"'
-          printf '%s' "$reply" | grep -q '"workspace_diagrams"'
+          grep -q '"workspace_graph"' <<<"$reply"
+          grep -q '"workspace_diagrams"' <<<"$reply"
+          hook_deny="$(printf '%s\n' '{"tool_name":"Bash"}' | "$bin_dir/coding" mcp-hook)"
+          printf '%s' "$hook_deny" | python3 -c '
+          import json, sys
+          out = json.load(sys.stdin)["hookSpecificOutput"]
+          assert out["hookEventName"] == "PreToolUse", out
+          assert out["permissionDecision"] == "deny", out
+          assert "Bash" in out["permissionDecisionReason"], out
+          print("mcp-hook denied Bash")
+          '
+          hook_allow="$(printf '%s\n' '{"tool_name":"mcp__coding__write"}' | "$bin_dir/coding" mcp-hook)"
+          printf '%s' "$hook_allow" | python3 -c '
+          import json, sys
+          out = json.load(sys.stdin)["hookSpecificOutput"]
+          assert out["permissionDecision"] == "allow", out
+          print("mcp-hook allowed mcp__coding__write")
+          '
+
+      - name: upload the binaries-only artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ runner.temp }}/coding-mcp-artifact/bin
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: emit handoff outputs
+        id: handoff
+        env:
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+        run: |
+          set -euo pipefail
           {
-            echo "mcp_config=$cfg/mcp.json"
-            echo "settings=$cfg/settings.json"
-            echo "bin_dir=$bin_dir"
+            echo "artifact_name=$ARTIFACT_NAME"
+            echo "configure_script=scripts/coding-mcp-configure.sh"
           } >> "$GITHUB_OUTPUT"
