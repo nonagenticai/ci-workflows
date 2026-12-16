@@ -47,7 +47,7 @@ repository is still private (the jobs report **skipped**) and activate at the pu
 | `node-service.yml` | a Node service (npm) with a Dockerfile | `secret-scan`, `no-private-refs`, `checks`, `image` | `image_ref`, `image_digest` |
 | `go-service.yml` | a Go service (Go module) with a Dockerfile | `secret-scan`, `no-private-refs`, `checks`, `image` | `image_ref`, `image_digest` |
 | `image-only.yml` | one container image from any Dockerfile, with no language checks | `secret-scan`, `no-private-refs`, `image` | `image_ref`, `image_digest` |
-| `coding-mcp.yml` | a Claude session that should use the coding MCP adapter + fail-closed hook | `coding-mcp` | `mcp_config`, `settings`, `bin_dir` |
+| `coding-mcp.yml` | a Claude session that should use the coding MCP adapter + fail-closed hook | `coding-mcp` | `artifact_name`, `configure_script` |
 
 `secret-scan` and `no-private-refs` are identical in all five: they check out the **caller's tree**
 plus `nonagenticai/ci-workflows@main` and run `scripts/secret-scan.sh` and
@@ -305,12 +305,22 @@ Apache-2.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 ### `coding-mcp.yml` — the coding MCP adapter for Claude sessions
 
 Builds `coding` and `coding-mcp` from `nonagenticai/coding` at the caller's pinned `client_ref`,
-writes a Claude Code MCP config (server name `coding`) and the fail-closed `coding mcp-hook`
-settings under `RUNNER_TEMP`, and smoke-checks `tools/list` for `workspace_graph` and
-`workspace_diagrams`. Inputs: `client_ref` (required), `coding_url` (default
-`https://api.nonagentic.ai/coding`), `tenant` (default `nonagentic`), `journal_path`; optional
-secret `CODING_TOKEN`. Outputs: `mcp_config`, `settings`, `bin_dir`. A missing token is recorded
-as a notice, never a silent pass.
+smokes the staged binaries, and uploads a **binaries-only** artifact (`coding` and `coding-mcp`
+at the artifact root). The setup job's `RUNNER_TEMP` does not exist in a caller's consumer job,
+so the workflow does not output paths: the consumer job downloads the artifact into its own
+`RUNNER_TEMP` and generates `mcp.json` and `settings.json` there with its own `CODING_TOKEN`
+environment variable. The token never enters the artifact.
+
+The smoke checks that `coding-mcp`'s `tools/list` contains `workspace_graph` and
+`workspace_diagrams`, and that the `PreToolUse` hook `coding mcp-hook` denies `Bash` (and allows
+`mcp__coding__*`). Inputs: `client_ref` (required), `coding_url` (default
+`https://api.nonagentic.ai/coding`, used by the smoke), `tenant` (default `nonagentic`, used by
+the smoke), `artifact_name` (default `coding-mcp-binaries`; set distinct values if one workflow
+run calls this workflow more than once). Optional secret `CODING_TOKEN`: only checked for the
+missing-token notice in the setup job; the consumer job supplies its own token when generating
+the config. Outputs: `artifact_name` (for `actions/download-artifact`) and `configure_script`
+(`scripts/coding-mcp-configure.sh`, run in the consumer job to create the config from that job's
+env). A missing `CODING_TOKEN` is recorded as a notice in both places, never a silent pass.
 
 ```yaml
 jobs:
@@ -319,6 +329,46 @@ jobs:
     with:
       client_ref: <coding commit sha>
       coding_url: https://api.nonagentic.ai/coding
-    secrets:
-      CODING_TOKEN: ${{ secrets.CODING_GATE_TOKEN }}
+      tenant: nonagentic
+
+  session:
+    needs: coding-mcp
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: nonagenticai/ci-workflows
+          ref: main
+          path: .ci-workflows
+          persist-credentials: false
+
+      # Handoff 1: binaries into THIS job's RUNNER_TEMP (artifact holds coding, coding-mcp).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.coding-mcp.outputs.artifact_name }}
+          path: ${{ runner.temp }}/coding-mcp/bin
+
+      # Handoff 2: token-bearing config generated in THIS job from THIS job's env.
+      - name: generate coding MCP config in this job's RUNNER_TEMP
+        env:
+          CODING_TOKEN: ${{ secrets.CODING_GATE_TOKEN }}
+          CODING_URL: https://api.nonagentic.ai/coding
+          CODING_TENANT: nonagentic
+          CODING_MCP_JOURNAL: ${{ runner.temp }}/coding-mcp/journal.ndjson
+        run: bash ".ci-workflows/${{ needs.coding-mcp.outputs.configure_script }}"
+
+      - name: run Claude with the coding MCP server and fail-closed hook
+        run: |
+          claude -p "<task>" \
+            --mcp-config "$RUNNER_TEMP/coding-mcp/mcp.json" \
+            --settings "$RUNNER_TEMP/coding-mcp/settings.json"
 ```
+
+`scripts/coding-mcp-configure.sh [CFG_DIR]` (default `$RUNNER_TEMP/coding-mcp`) marks the two
+downloaded binaries executable, writes `mcp.json` (`mcpServers.coding` with `CODING_URL`,
+`CODING_TENANT`, `CODING_TOKEN`, `CODING_MCP_JOURNAL`) and `settings.json` (the `PreToolUse`
+hook `coding mcp-hook`), both mode `0600`. `CODING_TOKEN` is read only from the consumer job's
+environment; without it the script emits a notice and writes an empty token, which only works
+against an unauthenticated or in-cluster URL.
