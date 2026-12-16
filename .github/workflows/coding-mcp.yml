@@ -1,0 +1,144 @@
+# The coding MCP adapter, reusable: build `coding` + `coding-mcp` at a pinned commit and write the
+# Claude Code MCP server config plus the fail-closed `coding mcp-hook` PreToolUse settings.
+#
+# A Claude session in CI consumes the outputs (`mcp_config`, `settings`, `bin_dir`) instead of
+# hand-rolling a build and config per repository. The adapter is an HTTP client only: it stores
+# no repository content and no tokens, and it needs `CODING_TOKEN` only when the coding URL is
+# behind the licence-gated edge. A missing token is recorded as a notice, never a silent pass.
+#
+# Gated on `!github.event.repository.private` like every workflow here: a public repository can
+# call it, and a private one reports the job skipped.
+name: coding-mcp
+
+on:
+  workflow_call:
+    inputs:
+      client_ref:
+        description: The nonagenticai/coding commit the client and MCP adapter are built from
+        required: true
+        type: string
+      coding_url:
+        description: Base URL of the coding service
+        required: false
+        type: string
+        default: https://api.nonagentic.ai/coding
+      tenant:
+        description: CODING_TENANT sent in X-Tenant-Id
+        required: false
+        type: string
+        default: nonagentic
+      journal_path:
+        description: Optional journal path (defaults to a file under RUNNER_TEMP)
+        required: false
+        type: string
+        default: ""
+    secrets:
+      CODING_TOKEN:
+        description: Optional licence bearer for the coding URL; never printed
+        required: false
+    outputs:
+      mcp_config:
+        description: Path to the generated Claude Code MCP config JSON
+        value: ${{ jobs.coding-mcp.outputs.mcp_config }}
+      settings:
+        description: Path to the generated Claude Code settings JSON (PreToolUse hook)
+        value: ${{ jobs.coding-mcp.outputs.settings }}
+      bin_dir:
+        description: Directory holding the installed coding and coding-mcp binaries
+        value: ${{ jobs.coding-mcp.outputs.bin_dir }}
+
+permissions:
+  contents: read
+
+jobs:
+  coding-mcp:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      mcp_config: ${{ steps.configure.outputs.mcp_config }}
+      settings: ${{ steps.configure.outputs.settings }}
+      bin_dir: ${{ steps.configure.outputs.bin_dir }}
+    env:
+      CODING_TOKEN: ${{ secrets.CODING_TOKEN }}
+    steps:
+      - name: record a missing coding token
+        if: ${{ env.CODING_TOKEN == '' }}
+        run: |
+          echo "::notice title=coding-mcp::CODING_TOKEN is empty; the generated MCP config carries no bearer token (use an in-cluster URL or unauthenticated calls only)."
+
+      - name: build coding and coding-mcp at the pinned ref
+        env:
+          CLIENT_REF: ${{ inputs.client_ref }}
+        run: |
+          set -euo pipefail
+          cargo install --git https://github.com/nonagenticai/coding --locked \
+            --rev "$CLIENT_REF" --bin coding --bin coding-mcp \
+            --root "$RUNNER_TEMP/coding-mcp-install"
+
+      - name: write the MCP config and fail-closed hook settings, then smoke tools/list
+        id: configure
+        env:
+          CODING_URL_IN: ${{ inputs.coding_url }}
+          TENANT_IN: ${{ inputs.tenant }}
+          JOURNAL_IN: ${{ inputs.journal_path }}
+        run: |
+          set -euo pipefail
+          bin_dir="$RUNNER_TEMP/coding-mcp-install/bin"
+          cfg="$RUNNER_TEMP/coding-mcp"
+          mkdir -p "$cfg"
+          journal="${JOURNAL_IN:-$cfg/journal.ndjson}"
+          python3 - "$bin_dir" "$cfg" "$CODING_URL_IN" "$TENANT_IN" "$journal" <<'PY'
+          import json
+          import os
+          import sys
+
+          bin_dir, cfg, url, tenant, journal = sys.argv[1:]
+          token = os.environ.get("CODING_TOKEN", "")
+          mcp = {
+              "mcpServers": {
+                  "coding": {
+                      "command": f"{bin_dir}/coding-mcp",
+                      "env": {
+                          "CODING_URL": url,
+                          "CODING_TENANT": tenant,
+                          "CODING_TOKEN": token,
+                          "CODING_MCP_JOURNAL": journal,
+                      },
+                  }
+              }
+          }
+          settings = {
+              "hooks": {
+                  "PreToolUse": [
+                      {
+                          "matcher": "*",
+                          "hooks": [
+                              {
+                                  "type": "command",
+                                  "command": f"{bin_dir}/coding mcp-hook",
+                              }
+                          ],
+                      }
+                  ]
+              }
+          }
+          for name, doc in (("mcp.json", mcp), ("settings.json", settings)):
+              path = os.path.join(cfg, name)
+              with open(path, "w", encoding="utf-8") as handle:
+                  json.dump(doc, handle, indent=2)
+                  handle.write("\n")
+              os.chmod(path, 0o600)
+          PY
+          reply="$(printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+            | env CODING_URL="$CODING_URL_IN" CODING_TENANT="$TENANT_IN" \
+              CODING_MCP_JOURNAL="$cfg/smoke-journal.ndjson" \
+              timeout 20 "$bin_dir/coding-mcp")"
+          printf '%s' "$reply" | grep -q '"workspace_graph"'
+          printf '%s' "$reply" | grep -q '"workspace_diagrams"'
+          echo "mcp_config=$cfg/mcp.json" >> "$GITHUB_OUTPUT"
+          echo "settings=$cfg/settings.json" >> "$GITHUB_OUTPUT"
+          echo "bin_dir=$bin_dir" >> "$GITHUB_OUTPUT"
