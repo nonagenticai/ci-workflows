@@ -35,7 +35,7 @@ land before the public flip and activate with no edit at the flip.
 
 ## Workflows
 
-Five reusable workflows. Each is called as
+Six reusable workflows. Each is called as
 `uses: nonagenticai/ci-workflows/.github/workflows/<workflow>@main`. Every job in every workflow is
 gated on `${{ !github.event.repository.private }}`, so a consumer can add the call while its
 repository is still private (the jobs report **skipped**) and activate at the public flip.
@@ -47,6 +47,7 @@ repository is still private (the jobs report **skipped**) and activate at the pu
 | `node-service.yml` | a Node service (npm) with a Dockerfile | `secret-scan`, `no-private-refs`, `checks`, `image` | `image_ref`, `image_digest` |
 | `go-service.yml` | a Go service (Go module) with a Dockerfile | `secret-scan`, `no-private-refs`, `checks`, `image` | `image_ref`, `image_digest` |
 | `image-only.yml` | one container image from any Dockerfile, with no language checks | `secret-scan`, `no-private-refs`, `image` | `image_ref`, `image_digest` |
+| `coding-mcp.yml` | a Claude session that should use the coding MCP adapter + fail-closed hook | `coding-mcp` | `mcp_config`, `settings`, `bin_dir` |
 
 `secret-scan` and `no-private-refs` are identical in all five: they check out the **caller's tree**
 plus `nonagenticai/ci-workflows@main` and run `scripts/secret-scan.sh` and
@@ -300,3 +301,24 @@ only licence that applies, and no licence server is involved.
 ## License
 
 Apache-2.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+
+### `coding-mcp.yml` — the coding MCP adapter for Claude sessions
+
+Builds `coding` and `coding-mcp` from `nonagenticai/coding` at the caller's pinned `client_ref`,
+writes a Claude Code MCP config (server name `coding`) and the fail-closed `coding mcp-hook`
+settings under `RUNNER_TEMP`, and smoke-checks `tools/list` for `workspace_graph` and
+`workspace_diagrams`. Inputs: `client_ref` (required), `coding_url` (default
+`https://api.nonagentic.ai/coding`), `tenant` (default `nonagentic`), `journal_path`; optional
+secret `CODING_TOKEN`. Outputs: `mcp_config`, `settings`, `bin_dir`. A missing token is recorded
+as a notice, never a silent pass.
+
+```yaml
+jobs:
+  coding-mcp:
+    uses: nonagenticai/ci-workflows/.github/workflows/coding-mcp.yml@main
+    with:
+      client_ref: <coding commit sha>
+      coding_url: https://api.nonagentic.ai/coding
+    secrets:
+      CODING_TOKEN: ${{ secrets.CODING_GATE_TOKEN }}
+```
