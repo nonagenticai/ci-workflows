@@ -1,0 +1,166 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Shared Renovate preset for nonagenticai PUBLIC repositories. Public onboarding commits {\"extends\":[\"github>nonagenticai/ci-workflows:renovate-preset\"]} so no public tree references a private repository path. This is the public subset of the org preset: private-only rules that name internal packages, internal registries or private security pipelines are intentionally omitted. Keep the shared rules in sync with the private preset.",
+
+  "extends": [
+    "config:recommended",
+    ":semanticCommitTypeAll(chore)",
+    ":dependencyDashboard"
+  ],
+  "timezone": "UTC",
+  "schedule": ["* 2-6 * * 1-5"],
+  "labels": ["dependencies", "renovate"],
+  "commitMessagePrefix": "chore(deps): ",
+
+  "prConcurrentLimit": 2,
+  "prHourlyLimit": 1,
+  "branchConcurrentLimit": 3,
+  "rebaseWhen": "conflicted",
+
+  "minimumReleaseAge": "7 days",
+  "internalChecksFilter": "strict",
+
+  "separateMajorMinor": true,
+  "separateMultipleMajor": false,
+  "separateMinorPatch": false,
+
+  "vulnerabilityAlerts": {
+    "description": "The ONLY path that bypasses minimumReleaseAge. A known-exploited CVE outranks the fear of a bad release. Lifting both per-repo limits inside this block (0 = unlimited) gives security PRs priority without relying on the packageRules-only prPriority field.",
+    "enabled": true,
+    "labels": ["dependencies", "renovate", "security"],
+    "schedule": ["at any time"],
+    "minimumReleaseAge": null,
+    "prConcurrentLimit": 0,
+    "prHourlyLimit": 0
+  },
+
+  "lockFileMaintenance": {
+    "description": "Monthly refresh of committed lockfiles (uv.lock, package-lock.json, bun.lock, yarn.lock). Disabled per-repo for the cohort that does not commit a lockfile.",
+    "enabled": true,
+    "schedule": ["* 2-6 1 * *"],
+    "commitMessageAction": "refresh lockfile",
+    "prConcurrentLimit": 1
+  },
+
+  "packageRules": [
+    {
+      "description": "1. n8n peer packages declared as \"*\" are UNPINNED BY DESIGN - the host n8n instance supplies the peer at runtime. Never rewrite a \"*\" into a range.",
+      "matchPackageNames": [
+        "n8n-workflow",
+        "n8n-core",
+        "n8n-nodes-base",
+        "/^@n8n\\//"
+      ],
+      "matchCurrentValue": "*",
+      "enabled": false
+    },
+    {
+      "description": "2. Any n8n peer that IS pinned: a major is a host-runtime compatibility decision, never automatic.",
+      "matchPackageNames": [
+        "n8n-workflow",
+        "n8n-core",
+        "n8n-nodes-base",
+        "/^@n8n\\//"
+      ],
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "3. Python repos ship a committed uv.lock and declare floors as '>='. A new release already SATISFIES the range, so Renovate's default would be a lockfile-only update: pyproject.toml would never move and stale floors would never close. rangeStrategy=bump raises the declared floor; CI (uv lock --check) fails any PR whose lock does not match.",
+      "matchManagers": ["pep621"],
+      "rangeStrategy": "bump"
+    },
+    {
+      "description": "4. python-lint group: the whole Python quality toolchain as one PR.",
+      "matchManagers": ["pep621"],
+      "matchPackageNames": [
+        "ruff", "mypy", "ty", "bandit", "pip-audit", "detect-secrets",
+        "pytest", "/^pytest-/", "coverage", "pre-commit", "/^types-/"
+      ],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "python-lint",
+      "groupSlug": "python-lint"
+    },
+    {
+      "description": "5. python-runtime group: framework/runtime non-majors together.",
+      "matchManagers": ["pep621"],
+      "matchDepTypes": ["project.dependencies", "dependencies"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "python-runtime",
+      "groupSlug": "python-runtime"
+    },
+    {
+      "description": "6. ORG STANDARD: psycopg v3.3+, no asyncpg. Declared AFTER rule 5 so this groupName wins over python-runtime. allowedVersions is a CEILING/FILTER on what may be PROPOSED - it cannot by itself rewrite a repo already floored lower; repos need a one-time raise plus lock refresh, then rule 3 keeps them there.",
+      "matchPackageNames": ["psycopg", "psycopg-binary", "psycopg-pool", "psycopg-c"],
+      "allowedVersions": ">=3.3.0",
+      "rangeStrategy": "bump",
+      "groupName": "psycopg (org standard >=3.3)",
+      "groupSlug": "psycopg"
+    },
+    {
+      "description": "7. asyncpg is BANNED org-wide. If it ever reappears in a pyproject, do not help it stay current - it should be removed, not upgraded.",
+      "matchPackageNames": ["asyncpg"],
+      "enabled": false
+    },
+    {
+      "description": "8. THE NO-COMMITTED-LOCKFILE COHORT. The n8n-nodes-* repos .gitignore package-lock.json and their CI runs 'npm install', not 'npm ci'. Renovate cannot lock-update a lockfile that is not in the repo, and under the default rangeStrategy an in-range release produces a lockfile-only update - which here means NO FILE CHANGES AT ALL, i.e. the update silently never happens. So for this cohort: rangeStrategy=bump, so the declared range in package.json is the thing that moves and the update is visible in the diff; and lockFileMaintenance off, because there is no lockfile to maintain and it would otherwise error every month.",
+      "matchRepositories": ["/^nonagenticai\\/n8n-nodes-/"],
+      "matchManagers": ["npm"],
+      "rangeStrategy": "bump",
+      "lockFileMaintenance": { "enabled": false }
+    },
+    {
+      "description": "9. Everything else that is an npm devDependency, non-major, in one PR.",
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["devDependencies"],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "dev-deps non-major",
+      "groupSlug": "dev-deps"
+    },
+    {
+      "description": "10. ts-toolchain group. Declared AFTER rule 9 so this groupName wins for toolchain packages. typescript + typescript-eslint + eslint + @types/* + prettier + vitest/jest move as ONE PR, because they constrain each other through peerDependencies and splitting them produces PRs that cannot go green alone.",
+      "matchManagers": ["npm"],
+      "matchPackageNames": [
+        "typescript", "/^@types\\//",
+        "/^typescript-eslint/", "/^@typescript-eslint\\//",
+        "eslint", "/^@eslint\\//", "/^eslint-/",
+        "prettier", "/^prettier-/",
+        "vitest", "/^@vitest\\//", "jest", "/^ts-/", "tsx", "tsup", "rimraf"
+      ],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "ts-toolchain",
+      "groupSlug": "ts-toolchain"
+    },
+    {
+      "description": "11. TYPESCRIPT CEILING - this is a TOOLCHAIN LIMIT, not a preference, and it is meant to be LIFTED. Measured: typescript-eslint@8.69.0 declares peer typescript '>=4.8.4 <6.1.0' and ts-jest@29.4.12 declares peer '>=4.3 <7'. TypeScript 7 is therefore unusable while those peers hold, and a proposal for it would open permanently-red PRs that no reviewer can merge. allowedVersions '<7' stops that. NOTE the tighter real constraint: typescript-eslint tops out below 6.1.0, so even a TS 6.1+ proposal only goes green if typescript-eslint moves in the SAME PR - which is precisely what rule 10's ts-toolchain group arranges. REMOVE THIS RULE when typescript-eslint and ts-jest both publish TypeScript 7 support.",
+      "matchPackageNames": ["typescript"],
+      "allowedVersions": "<7"
+    },
+    {
+      "description": "12. MAJORS: never grouped, never automatic. Majors queue as a checkbox on the Dependency Dashboard until a human ticks them. The 21-day age floor is deliberately longer than the 7-day baseline: a .0 major is where regressions and same-week yanks live.",
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true,
+      "labels": ["dependencies", "renovate", "major"],
+      "minimumReleaseAge": "21 days"
+    },
+    {
+      "description": "13. GitHub Actions. Org CI pins actions to an EXACT PATCH TAG (owner/action@vX.Y.Z), not a SHA, and a mutable major tag (@vX) is a hard CI failure. So these are tag updates and Renovate must keep writing the full triple - never let it rewrite a pin down to @vX. Grouped and monthly: a churny weekly PR on every repo trains people to ignore the label. Non-majors only, so an action major does not ride along inside a grouped PR - rule 12 already parks majors on the dashboard.",
+      "matchManagers": ["github-actions"],
+      "groupName": "github-actions",
+      "groupSlug": "github-actions",
+      "matchUpdateTypes": ["minor", "patch", "digest", "pin"],
+      "schedule": ["* 2-6 1 * *"]
+    }
+  ],
+
+  "npm": { "postUpdateOptions": ["npmDedupe"] },
+  "pep621": { "enabled": true },
+
+  "ignorePaths": [
+    "**/node_modules/**",
+    "**/.venv/**",
+    "**/templates/**",
+    "**/fixtures/**",
+    "**/test/fixtures/**"
+  ]
+}
