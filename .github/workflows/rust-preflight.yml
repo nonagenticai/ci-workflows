@@ -8,11 +8,17 @@ name: rust-preflight-public
 # Mac for an answer a free GitHub-hosted runner gives in minutes, in parallel, with no quota.
 # Compilation therefore belongs HERE, and never on a developer's box.
 #
-# What it is NOT: a second CI. It runs no test suite — `cargo nextest` is the PR workflow's job.
-# It answers one question with the two steps a Rust PR fails on before anything else: is the tree
-# formatted, and does `cargo clippy --all-targets -D warnings` pass. Because `--all-targets`
+# It answers the first question with two steps a Rust PR fails on before anything else: is the
+# tree formatted, and does `cargo clippy --all-targets -D warnings` pass. Because `--all-targets`
 # compiles the test and bench targets too, a type error in `tests/` fails here — the failure a
 # static analyser cannot see and a formatter cannot catch.
+#
+# By default that is ALL it runs: no test suite (`cargo nextest` stays the PR workflow's job).
+# A caller may opt into diff-scoped tests by setting `test_after_lint: true` and providing
+# `test_command` (e.g. a repository's affected-test script). That starts Postgres 19 and Redis,
+# exports their URLs, and runs the command from `working_directory` after clippy. The extra
+# work is bounded to ~5–10 minutes on a warm cache, so it catches a red before a PR run without
+# paying for the 40-minute PR suite.
 #
 # Callers run the exported `rust-preflight` workflow from a small `preflight.yml`:
 #
@@ -24,6 +30,14 @@ name: rust-preflight-public
 #     preflight:
 #       uses: nonagenticai/ci-workflows/.github/workflows/rust-preflight.yml@<sha>
 #       with: {package: conveyor, cache_shared_key: checks}
+#
+# For diff-scoped tests add:
+#
+#       with:
+#         package: conveyor
+#         cache_shared_key: checks
+#         test_after_lint: true
+#         test_command: bash scripts/ci/gate-affected.sh --no-fetch
 #
 # A push-triggered preflight is deliberately NOT the lane rule's "never push to see what CI says".
 # That rule forbids using the PR as a compiler. This fires on the branch a session must push
@@ -54,17 +68,48 @@ on:
           saves — `save-if` is main-only — so it cannot evict the cache it borrows.
         type: string
         default: "preflight"
-      needs_postgres:
+      test_after_lint:
         description: >
-          Start Postgres 18 on 127.0.0.1:5432 before the compile. Off by default: a workspace
-          that avoids `sqlx::query!` (conveyor documents exactly that in `crates/store`) needs no
-          database to COMPILE. Turn it on only for a workspace whose build-time macros query.
+          Run `test_command` after clippy. Off by default so existing callers keep the fmt +
+          clippy compile gate only. When true, Postgres 19 and Redis are started and their URLs
+          are exported (DATABASE_URL, TEST_DATABASE_URL, REDIS_URL).
         type: boolean
         default: false
+      test_command:
+        description: >
+          Shell run in `working_directory` after clippy when `test_after_lint` is true, for
+          example a repository's diff-scoped affected-test script. Required when
+          `test_after_lint` is true.
+        type: string
+        default: ""
+      needs_postgres:
+        description: >
+          Start Postgres 19 on 127.0.0.1:5432 before the compile. Off by default: a workspace
+          that avoids `sqlx::query!` (conveyor documents exactly that in `crates/store`) needs no
+          database to COMPILE. Turn it on for a workspace whose build-time macros query; also
+          started automatically when `test_after_lint` is true.
+        type: boolean
+        default: false
+      postgres_image:
+        description: "Image tag for the Postgres service (Postgres 19 is the estate standard)."
+        type: string
+        default: "postgres:19"
+      needs_redis:
+        description: >
+          Start Redis on 127.0.0.1:6379 before the compile. Also started automatically when
+          `test_after_lint` is true.
+        type: boolean
+        default: false
+      redis_image:
+        description: "Image tag for the Redis service."
+        type: string
+        default: "library/redis:8.10.1-alpine"
       timeout_minutes:
-        description: "Job cap. A cancelled run reports as *pending*, not red — keep headroom."
+        description: >
+          Job cap. A cancelled run reports as *pending*, not red — keep headroom. The default
+          leaves room for a warm-cache diff-scoped test run after fmt and clippy.
         type: number
-        default: 30
+        default: 45
 
 # Least privilege: this workflow reads a tree and compiles it. It never writes.
 permissions:
@@ -82,11 +127,30 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       # Named once rather than written inline: a literal `name:tag` in a `docker` line trips the
       # estate's upstream-ref lint, and the variable form is what the archetype already uses.
-      PG_IMAGE: postgres:19
+      PG_IMAGE: ${{ inputs.postgres_image }}
+      REDIS_IMAGE: ${{ inputs.redis_image }}
+      # The names every hand-rolled consumer already exports, so a migrated caller's tests keep
+      # finding the services. Empty when the corresponding service is off.
+      DATABASE_URL: ${{ (inputs.needs_postgres || inputs.test_after_lint) && 'postgres://postgres:postgres@127.0.0.1:5432/postgres' || '' }}
+      TEST_DATABASE_URL: ${{ (inputs.needs_postgres || inputs.test_after_lint) && 'postgres://postgres:postgres@127.0.0.1:5432/postgres' || '' }}
+      REDIS_URL: ${{ (inputs.needs_redis || inputs.test_after_lint) && 'redis://127.0.0.1:6379/' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      # Validate before paying for a compile: a test run with no command would otherwise
+      # silently look like the fmt+clippy-only default.
+      - name: validate inputs
+        env:
+          TEST_AFTER_LINT: ${{ inputs.test_after_lint }}
+          TEST_COMMAND: ${{ inputs.test_command }}
+        run: |
+          set -euo pipefail
+          if [ "${TEST_AFTER_LINT}" = "true" ] && [ -z "${TEST_COMMAND}" ]; then
+            echo "::error::test_after_lint is true but test_command is empty"
+            exit 1
+          fi
 
       # The toolchain follows `rust-toolchain.toml`, so this job compiles with the EXACT channel
       # and components the repository pins — not whatever the runner image happens to carry. That
@@ -114,8 +178,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           env-vars: CARGO_PROFILE_DEV_DEBUG
 
-      - name: start Postgres 18 (only when the workspace compiles against one)
-        if: ${{ inputs.needs_postgres }}
+      - name: start Postgres 19 (when the workspace compiles or tests against one)
+        if: ${{ inputs.needs_postgres || inputs.test_after_lint }}
         # --shm-size is load-bearing: Docker's default /dev/shm is 64 MiB and Postgres parallel
         # workers allocate dynamic shared memory there (`53100 could not resize shared memory
         # segment`). No --tmpfs for the data directory — a tmpfs is RAM-capped and a migrated
@@ -132,6 +196,24 @@ jobs:
             sleep 1
           done
           docker exec preflight-pg pg_isready -h 127.0.0.1 -U postgres
+
+      - name: start Redis (when the workspace tests against a broker)
+        if: ${{ inputs.needs_redis || inputs.test_after_lint }}
+        # Same storage reasoning as Postgres: no --tmpfs for the data directory. Redis is a test
+        # broker, not the datastore under test, and a RAM-capped append-only file fails inside a
+        # container where the test log cannot see it. --shm-size stays explicit for the same
+        # reason it is on Postgres: the 64 MiB default is not a budget to discover in a red run.
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name preflight-redis \
+            --shm-size=1g \
+            -p 127.0.0.1:6379:6379 \
+            "$REDIS_IMAGE"
+          for _ in $(seq 1 60); do
+            docker exec preflight-redis redis-cli ping >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec preflight-redis redis-cli ping
 
       # Sub-second, and the single most common trivial red. It runs over the whole workspace
       # (`--all`), not the touched files: rustfmt's verdict is about the committed tree.
@@ -158,3 +240,12 @@ jobs:
             args+=(${EXTRA})
           fi
           cargo clippy "${args[@]}" -- -D warnings
+
+      # Diff-scoped tests, opt-in: the caller supplies a command (for example an affected-test
+      # script) that runs from working_directory after clippy. The command reaches the shell
+      # through the environment, matching the clippy step — never interpolated into `run:`.
+      - name: test_command (diff-scoped tests)
+        if: ${{ inputs.test_after_lint }}
+        env:
+          TEST_COMMAND: ${{ inputs.test_command }}
+        run: bash -c "${TEST_COMMAND}"
