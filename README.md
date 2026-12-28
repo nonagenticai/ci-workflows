@@ -198,8 +198,8 @@ Flux in `gitops-production` watches the ghcr package through the service's `Imag
    workflows push for a same-repository PR. There is no `pull_request_target` and no
    `workflow_run`.
 3. **No private infrastructure in a public tree.** Two gates, both run on every PR:
-   - `scripts/secret-scan.sh` — betterleaks (pinned, sha256-verified) in **directory** mode over
-     the whole tree, using the repo's own `.betterleaks.toml` or the fleet copy here.
+   - `scripts/secret-scan.sh` — betterleaks 2.0.3 (pinned, sha256-verified) in **filesystem** mode
+     over the whole tree, using the repo's own `.betterleaks.toml` or the fleet copy here.
    - `scripts/no-private-refs.sh` — refuses internal-only host names, tailnet addresses, the
      estate's private DNS suffixes and private repository paths in any tracked file (docs and
      fixtures included). The exact patterns live in the script; allowlist:
