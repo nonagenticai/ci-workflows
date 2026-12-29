@@ -241,6 +241,19 @@ jobs:
       package: rust-app-a
       timeout_minutes: 15
 
+  # Proves the opt-in diff-scoped test mode: `test_after_lint` starts Postgres 19 and Redis,
+  # exports their URLs, and runs `test_command` from `working_directory` after clippy. The
+  # fixture probe asserts the working directory, runs the Rust tests, and verifies Postgres is
+  # major version 19 and both services accept connections.
+  rust-preflight-tests:
+    uses: ./.github/workflows/rust-preflight.yml
+    with:
+      working_directory: fixtures/rust-app
+      package: rust-app-a
+      test_after_lint: true
+      test_command: bash check-services.sh
+      timeout_minutes: 25
+
   imageonly:
     uses: ./.github/workflows/image-only.yml
     permissions:
